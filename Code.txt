@@ -1,0 +1,1178 @@
+# ===================== INSTALLS (UNCOMMENT IF NEEDED) =====================
+# !pip install -q torch torchvision timm opencv-python numpy pandas scikit-learn xgboost networkx joblib matplotlib seaborn tqdm
+
+import gzip
+import io
+import os
+import re
+import urllib.request
+import warnings
+from typing import Dict, List, Tuple
+
+import cv2
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+import timm
+import torch
+from scipy.stats import gmean
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
+from sklearn.feature_selection import SelectKBest, f_classif, mutual_info_classif
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    auc,
+    balanced_accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_recall_curve,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+    roc_curve,
+    silhouette_score,
+)
+from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.neural_network import MLPClassifier
+from sklearn.preprocessing import RobustScaler, StandardScaler, label_binarize
+from sklearn.svm import SVC
+from sklearn.utils.class_weight import compute_sample_weight
+from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
+
+warnings.filterwarnings("ignore")
+sns.set()
+
+try:
+    import networkx as nx
+    from networkx.algorithms import community as nx_comm
+    NX_AVAILABLE = True
+except Exception:
+    NX_AVAILABLE = False
+
+try:
+    from IPython.display import display
+except Exception:
+    display = print
+
+try:
+    from catboost import CatBoostClassifier
+    CATBOOST_AVAILABLE = True
+except Exception:
+    CATBOOST_AVAILABLE = False
+
+try:
+    from xgboost import XGBClassifier
+    XGBOOST_AVAILABLE = True
+except Exception:
+    XGBOOST_AVAILABLE = False
+
+
+# ===================== CONFIG =====================
+CEL_INPUT_ROOT = "/kaggle/input/datasets/mohitkumarhalder/gse30784-raw"
+DEFAULT_TRAIN_DIR = "/kaggle/working/OralCData1040/Train"
+DEFAULT_TEST_DIR = "/kaggle/working/OralCData1040/Test"
+
+WORKING_DIR = "/kaggle/working"
+SAVE_PATH = os.path.join(WORKING_DIR, "final_multimodal_models.joblib")
+PLOTS_DIR = os.path.join(WORKING_DIR, "plots")
+
+CANONICAL_CLASSES = ["normal", "pre-cancerous", "oscc"]
+CLASS_TO_IDX = {c: i for i, c in enumerate(CANONICAL_CLASSES)}
+
+# Omics & Graph-Theoretic Gene Selection hyperparameters (Rostami et al., 2022 inspired)
+OMICS_TEST_SIZE = 0.20
+CANDIDATE_POOL_K = 600          # top relevance probesets entering graph construction
+MAX_SELECTED_FEATURES = 400    # final selected genes across detected communities
+CORR_EDGE_THRESHOLD = 0.45     # absolute correlation edge threshold in gene similarity graph
+RELEVANCE_WEIGHT = 0.55        # multi-objective weight for class relevance vs. centrality
+OMICS_CV_FOLDS = 5
+EPOCHS = 200
+
+# Image hyperparameters
+IMG_SIZE = (456, 456)
+BATCH_SIZE = 32
+PCA_COMPONENTS = 400
+OMICS_FUSION_WEIGHT = 0.5
+
+os.makedirs(WORKING_DIR, exist_ok=True)
+os.makedirs(PLOTS_DIR, exist_ok=True)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Using device:", device)
+
+
+def normalize_label_name(raw_name):
+    t = str(raw_name).strip().lower()
+    if any(k in t for k in ["normal", "healthy", "control"]):
+        return "normal"
+    if any(
+        k in t
+        for k in [
+            "dysplasia",
+            "leukoplakia",
+            "opl",
+            "osmf",
+            "pre-cancer",
+            "precancer",
+            "premalignant",
+            "opmd",
+        ]
+    ):
+        return "pre-cancerous"
+    if any(
+        k in t
+        for k in [
+            "oscc",
+            "squamous cell carcinoma",
+            "scc",
+            "tumor",
+            "tumour",
+            "cancer",
+            "malignant",
+            "wd_oscc",
+            "md_oscc",
+            "pd_oscc",
+        ]
+    ):
+        return "oscc"
+    return np.nan
+
+
+def show_and_save(fig, fname=None, show=True, save=True):
+    if show:
+        display(fig)
+    if save and fname:
+        fig.savefig(os.path.join(PLOTS_DIR, fname), bbox_inches="tight")
+    plt.close(fig)
+
+
+def get_probabilities(model, X):
+    if hasattr(model, "predict_proba"):
+        return model.predict_proba(X)
+    if hasattr(model, "decision_function"):
+        s = model.decision_function(X)
+        if s.ndim == 1:
+            s = np.vstack([-s, s]).T
+        e = np.exp(s - np.max(s, axis=1, keepdims=True))
+        return e / np.sum(e, axis=1, keepdims=True)
+    p = model.predict(X)
+    c = np.unique(p)
+    out = np.zeros((len(p), len(c)))
+    idx = {cl: i for i, cl in enumerate(c)}
+    for i, val in enumerate(p):
+        out[i, idx[val]] = 1.0
+    return out
+
+
+def ensure_proba_dims(lst: List[np.ndarray], n_classes: int) -> List[np.ndarray]:
+    out = []
+    for p in lst:
+        if p.shape[1] < n_classes:
+            pad = np.zeros((p.shape[0], n_classes - p.shape[1]))
+            p = np.hstack([p, pad])
+        out.append(p)
+    return out
+
+
+# =====================================================================
+# PART 1: GRAPH-THEORETIC OMICS GENE SELECTION & CLASSIFICATION (GSE30784)
+# =====================================================================
+def load_gse30784_omics():
+    cel_files = []
+    if os.path.isdir(CEL_INPUT_ROOT):
+        cel_files = sorted(
+            os.path.join(r, f)
+            for r, _, fs in os.walk(CEL_INPUT_ROOT)
+            for f in fs
+            if f.lower().endswith((".cel", ".cel.gz"))
+        )
+    local_gsm_ids = sorted({
+        re.match(r"^(GSM\d+)", os.path.basename(p), flags=re.IGNORECASE).group(1).upper()
+        for p in cel_files
+        if re.match(r"^(GSM\d+)", os.path.basename(p), flags=re.IGNORECASE)
+    })
+    print(f"Found {len(cel_files)} CEL files ({len(local_gsm_ids)} unique GSM IDs) in {CEL_INPUT_ROOT}")
+
+    series_matrix_url = (
+        "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE30nnn/GSE30784/matrix/GSE30784_series_matrix.txt.gz"
+    )
+    local_matrix_candidates = [
+        os.path.join(r, f)
+        for base in [CEL_INPUT_ROOT, "/kaggle/input", WORKING_DIR]
+        if os.path.isdir(base)
+        for r, _, fs in os.walk(base)
+        for f in fs
+        if "gse30784" in f.lower() and "series_matrix" in f.lower()
+    ]
+
+    if local_matrix_candidates:
+        matrix_path = local_matrix_candidates[0]
+        print("Using local series matrix:", matrix_path)
+        with gzip.open(matrix_path, "rt", encoding="utf-8", errors="replace") as f:
+            meta_text = f.read()
+    else:
+        print("Downloading GSE30784 series matrix from NCBI GEO...")
+        req = urllib.request.Request(series_matrix_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            meta_text = gzip.decompress(resp.read()).decode("utf-8", errors="replace")
+        with gzip.open(os.path.join(WORKING_DIR, "GSE30784_series_matrix.txt.gz"), "wt", encoding="utf-8") as f:
+            f.write(meta_text)
+
+    lines = meta_text.splitlines()
+    meta_lines = [line.strip().split("\t") for line in lines if line.startswith("!Sample_")]
+
+    gsm_ids = []
+    sample_descriptions = {}
+    for parts in meta_lines:
+        key = parts[0].strip('"')
+        vals = [v.strip('"') for v in parts[1:]]
+        if key == "!Sample_geo_accession":
+            gsm_ids = vals
+        elif key in {"!Sample_title", "!Sample_source_name_ch1", "!Sample_characteristics_ch1"}:
+            for i, gsm in enumerate(gsm_ids):
+                if i < len(vals):
+                    sample_descriptions[gsm] = f"{sample_descriptions.get(gsm, '')} | {vals[i]}".strip(" |")
+
+    gsm_to_class = {gsm: normalize_label_name(desc) for gsm, desc in sample_descriptions.items()}
+
+    begin_idx = next(i for i, l in enumerate(lines) if l.startswith("!series_matrix_table_begin")) + 1
+    end_idx = next(i for i, l in enumerate(lines) if l.startswith("!series_matrix_table_end"))
+
+    expr_matrix = pd.read_csv(
+        io.StringIO("\n".join(lines[begin_idx:end_idx])),
+        sep="\t",
+        index_col=0,
+    )
+    expr_matrix.index = expr_matrix.index.astype(str).str.strip('"')
+    expr_matrix.columns = expr_matrix.columns.astype(str).str.strip('"')
+
+    matched_gsms = [g for g in local_gsm_ids if g in expr_matrix.columns]
+    if matched_gsms:
+        expr_matrix = expr_matrix[matched_gsms]
+
+    y_all = pd.Series([gsm_to_class.get(g, np.nan) for g in expr_matrix.columns], index=expr_matrix.columns)
+    valid_mask = y_all.notna()
+
+    X = expr_matrix.T.loc[valid_mask].apply(pd.to_numeric, errors="coerce")
+    y_labels = y_all.loc[valid_mask]
+    y_idx = np.array([CLASS_TO_IDX[lbl] for lbl in y_labels])
+
+    print("Omics samples x probesets:", X.shape)
+    print("Omics class counts:", y_labels.value_counts().to_dict())
+    return X, y_idx
+
+
+class MultiObjectiveGraphGeneSelector:
+    """
+    Graph-theoretic microarray gene selector inspired by Rostami et al. (2022):
+      1) Computes gene class relevance (normalized ANOVA F + Mutual Information).
+      2) Builds a gene similarity graph on top candidate genes using absolute correlation.
+      3) Detects gene communities (Louvain / greedy modularity) and computes node centrality.
+      4) Ranks and selects diverse, high-centrality/high-relevance genes across communities.
+    """
+
+    def __init__(
+        self,
+        candidate_k: int = 600,
+        n_selected: int = 100,
+        corr_threshold: float = 0.45,
+        relevance_weight: float = 0.55,
+    ):
+        self.candidate_k = candidate_k
+        self.n_selected = n_selected
+        self.corr_threshold = corr_threshold
+        self.relevance_weight = relevance_weight
+        self.selected_features_: List[str] = []
+        self.gene_scores_df_: pd.DataFrame = pd.DataFrame()
+        self.n_communities_: int = 0
+
+    def fit(self, X_scaled_df: pd.DataFrame, y: np.ndarray):
+        cols = list(X_scaled_df.columns)
+        n_cand = min(self.candidate_k, len(cols))
+
+        f_vals = np.nan_to_num(f_classif(X_scaled_df, y)[0], nan=0.0)
+        mi_vals = np.nan_to_num(mutual_info_classif(X_scaled_df, y, random_state=42), nan=0.0)
+
+        f_series = pd.Series(f_vals, index=cols)
+        mi_series = pd.Series(mi_vals, index=cols)
+
+        f_norm = f_series / (f_series.max() + 1e-12)
+        mi_norm = mi_series / (mi_series.max() + 1e-12)
+        rel_all = 0.5 * f_norm + 0.5 * mi_norm
+
+        cand_genes = rel_all.sort_values(ascending=False).head(n_cand).index.tolist()
+        X_cand = X_scaled_df[cand_genes]
+
+        corr_mat = X_cand.corr().fillna(0.0).abs().values
+        np.fill_diagonal(corr_mat, 0.0)
+
+        centrality = pd.Series(0.0, index=cand_genes)
+        community_id = pd.Series(0, index=cand_genes, dtype=int)
+
+        if NX_AVAILABLE and len(cand_genes) > 1:
+            G = nx.Graph()
+            G.add_nodes_from(cand_genes)
+            rows, cols_idx = np.where(corr_mat >= self.corr_threshold)
+            for r_i, c_i in zip(rows, cols_idx):
+                if r_i < c_i:
+                    G.add_edge(cand_genes[r_i], cand_genes[c_i], weight=float(corr_mat[r_i, c_i]))
+
+            if G.number_of_edges() == 0:
+                k_neighbors = min(5, len(cand_genes) - 1)
+                for i, g_src in enumerate(cand_genes):
+                    top_nbrs = np.argsort(-corr_mat[i])[:k_neighbors]
+                    for j in top_nbrs:
+                        if i != j and corr_mat[i, j] > 0:
+                            G.add_edge(g_src, cand_genes[j], weight=float(corr_mat[i, j]))
+
+            try:
+                cent_dict = nx.eigenvector_centrality(G, max_iter=500, tol=1e-4, weight="weight")
+            except Exception:
+                cent_dict = nx.degree_centrality(G)
+            centrality = pd.Series(cent_dict).reindex(cand_genes).fillna(0.0)
+            if centrality.max() > 0:
+                centrality = centrality / (centrality.max() + 1e-12)
+
+            try:
+                comms = list(nx_comm.louvain_communities(G, weight="weight", seed=42))
+            except Exception:
+                comms = list(nx_comm.greedy_modularity_communities(G, weight="weight"))
+
+            self.n_communities_ = len(comms)
+            for cid, comm_nodes in enumerate(comms):
+                for node in comm_nodes:
+                    community_id.loc[node] = cid
+        else:
+            deg_sim = corr_mat.mean(axis=1)
+            centrality = pd.Series(deg_sim / (deg_sim.max() + 1e-12), index=cand_genes)
+            n_comm = min(8, max(2, len(cand_genes) // 25))
+            km_comm = KMeans(n_clusters=n_comm, random_state=42, n_init=10).fit(X_cand.T)
+            community_id = pd.Series(km_comm.labels_, index=cand_genes, dtype=int)
+            self.n_communities_ = n_comm
+
+        rel_cand = rel_all[cand_genes]
+        mo_score = self.relevance_weight * rel_cand + (1.0 - self.relevance_weight) * centrality
+
+        scores_df = pd.DataFrame({
+            "gene": cand_genes,
+            "relevance": rel_cand.values,
+            "centrality": centrality.values,
+            "community": community_id.values,
+            "mo_score": mo_score.values,
+        }).sort_values(by=["mo_score", "relevance"], ascending=[False, False])
+
+        target_k = min(self.n_selected, len(cand_genes))
+        selected: List[str] = []
+        comm_groups = {
+            cid: grp["gene"].tolist()
+            for cid, grp in scores_df.groupby("community", sort=False)
+        }
+        comm_order = sorted(
+            comm_groups.keys(),
+            key=lambda c: scores_df[scores_df["community"] == c]["mo_score"].max(),
+            reverse=True,
+        )
+
+        ptr = {c: 0 for c in comm_order}
+        while len(selected) < target_k:
+            progressed = False
+            for c in comm_order:
+                g_list = comm_groups[c]
+                idx = ptr[c]
+                if idx < len(g_list):
+                    g_name = g_list[idx]
+                    ptr[c] += 1
+                    if g_name not in selected:
+                        selected.append(g_name)
+                        progressed = True
+                        if len(selected) >= target_k:
+                            break
+            if not progressed:
+                break
+
+        self.selected_features_ = selected
+        self.gene_scores_df_ = scores_df.set_index("gene")
+        return self
+
+
+class GraphOmicsPreprocessor:
+    """Leak-free imputer + scaler + MultiObjectiveGraphGeneSelector."""
+
+    def __init__(
+        self,
+        candidate_k: int = 600,
+        n_selected: int = 100,
+        corr_threshold: float = 0.45,
+        relevance_weight: float = 0.55,
+    ):
+        self.medians_: pd.Series = pd.Series(dtype=float)
+        self.feature_columns_: List[str] = []
+        self.robust_scaler = RobustScaler()
+        self.std_scaler = StandardScaler()
+        self.graph_selector = MultiObjectiveGraphGeneSelector(
+            candidate_k=candidate_k,
+            n_selected=n_selected,
+            corr_threshold=corr_threshold,
+            relevance_weight=relevance_weight,
+        )
+        self.selected_features_: List[str] = []
+
+    def _scale(self, X_df: pd.DataFrame, fit: bool = False) -> pd.DataFrame:
+        aligned = (
+            X_df.reindex(columns=self.feature_columns_)
+            .apply(pd.to_numeric, errors="coerce")
+            .fillna(self.medians_)
+        )
+        if fit:
+            r = self.robust_scaler.fit_transform(aligned)
+            s = self.std_scaler.fit_transform(r)
+        else:
+            r = self.robust_scaler.transform(aligned)
+            s = self.std_scaler.transform(r)
+        return pd.DataFrame(s, index=aligned.index, columns=self.feature_columns_)
+
+    def fit(self, X_train_df: pd.DataFrame, y_train: np.ndarray):
+        self.feature_columns_ = list(X_train_df.columns)
+        self.medians_ = X_train_df.apply(pd.to_numeric, errors="coerce").median(axis=0).fillna(0.0)
+        Xs = self._scale(X_train_df, fit=True)
+        self.graph_selector.fit(Xs, y_train)
+        self.selected_features_ = self.graph_selector.selected_features_
+        return self
+
+    def transform(self, X_df: pd.DataFrame) -> pd.DataFrame:
+        Xs = self._scale(X_df, fit=False)
+        return Xs[self.selected_features_]
+
+    def fit_transform(self, X_train_df: pd.DataFrame, y_train: np.ndarray) -> pd.DataFrame:
+        return self.fit(X_train_df, y_train).transform(X_train_df)
+
+
+def get_omics_classifiers(y_train: np.ndarray) -> Tuple[Dict[str, object], np.ndarray]:
+    sample_weights = compute_sample_weight(class_weight="balanced", y=y_train)
+    clfs: Dict[str, object] = {
+        "logreg": LogisticRegression(
+            C=0.25, max_iter=EPOCHS * 25, class_weight="balanced", random_state=42
+        ),
+        "rf": RandomForestClassifier(
+            n_estimators=max(300, EPOCHS * 2),
+            max_depth=12,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=-1,
+        ),
+        "et": ExtraTreesClassifier(
+            n_estimators=max(300, EPOCHS * 2),
+            max_depth=14,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=-1,
+        ),
+        "svc": SVC(
+            C=1.5, gamma="scale", probability=True, kernel="rbf", class_weight="balanced", random_state=42
+        ),
+        "mlp": MLPClassifier(
+            hidden_layer_sizes=(256, 128),
+            alpha=1e-2,
+            learning_rate_init=1e-3,
+            max_iter=1500,
+            early_stopping=True,
+            validation_fraction=0.15,
+            n_iter_no_change=25,
+            random_state=42,
+        ),
+    }
+    if XGBOOST_AVAILABLE:
+        clfs["xgb"] = XGBClassifier(
+            objective="multi:softprob",
+            num_class=len(CANONICAL_CLASSES),
+            n_estimators=400,
+            max_depth=4,
+            learning_rate=0.03,
+            subsample=0.85,
+            colsample_bytree=0.8,
+            reg_alpha=0.5,
+            reg_lambda=2.0,
+            eval_metric="mlogloss",
+            random_state=42,
+        )
+    if CATBOOST_AVAILABLE:
+        clfs["catboost"] = CatBoostClassifier(
+            iterations=400, depth=5, learning_rate=0.04, verbose=False, random_state=42
+        )
+    return clfs, sample_weights
+
+
+def fit_omics_classifier(name: str, clf, X_tr: pd.DataFrame, y_tr: np.ndarray, sample_weights: np.ndarray):
+    if name in {"rf", "et", "xgb", "catboost"}:
+        try:
+            clf.fit(X_tr, y_tr, sample_weight=sample_weights)
+            return clf
+        except TypeError:
+            pass
+    clf.fit(X_tr, y_tr)
+    return clf
+
+
+def omics_hybrid_ensemble(probs_list: List[np.ndarray], blend_alpha: float = 0.5) -> np.ndarray:
+    aligned = ensure_proba_dims(probs_list, len(CANONICAL_CLASSES))
+    stack = np.stack(aligned, axis=0)
+    arith = stack.mean(axis=0)
+    arith = arith / np.sum(arith, axis=1, keepdims=True)
+
+    geo = gmean(np.clip(stack, 1e-12, 1.0), axis=0)
+    geo = geo / np.sum(geo, axis=1, keepdims=True)
+
+    hybrid = blend_alpha * arith + (1.0 - blend_alpha) * geo
+    return hybrid / np.sum(hybrid, axis=1, keepdims=True)
+
+
+def best_kmeans_by_silhouette(X):
+    best_score, best_model = -1.0, None
+    for k in range(2, min(10, len(X))):
+        km = KMeans(n_clusters=k, random_state=42, n_init=10)
+        labels = km.fit_predict(X)
+        if len(set(labels)) > 1:
+            sc = silhouette_score(X, labels)
+            if sc > best_score:
+                best_score, best_model = sc, km
+    if best_model is None:
+        best_model = KMeans(n_clusters=2, random_state=42, n_init=10).fit(X)
+        best_score = silhouette_score(X, best_model.labels_)
+    return best_model, best_score
+
+
+def plot_graph_gene_scores(scores_df: pd.DataFrame, selected_genes: List[str], fname="graph_gene_selection.png"):
+    if scores_df.empty:
+        return
+    plot_df = scores_df.copy()
+    plot_df["selected"] = plot_df.index.isin(selected_genes)
+    fig, ax = plt.subplots(figsize=(8, 6))
+    sns.scatterplot(
+        data=plot_df,
+        x="centrality",
+        y="relevance",
+        hue="community",
+        style="selected",
+        palette="tab10",
+        s=55,
+        ax=ax,
+    )
+    ax.set_title("Multi-Objective Graph Gene Selection: Relevance vs. Node Centrality")
+    ax.set_xlabel("Normalized Graph Node Centrality")
+    ax.set_ylabel("Normalized Gene Relevance (ANOVA + MI)")
+    ax.legend(bbox_to_anchor=(1.05, 1), loc=2, borderaxespad=0.0)
+    fig.tight_layout()
+    show_and_save(fig, fname, show=True, save=True)
+
+
+def plot_clusters(X, km_model, labels, title, fname, show=True, save=True):
+    X_np = X.values if hasattr(X, "values") else np.asarray(X)
+    if X_np.shape[1] > 2:
+        pca_2d = PCA(n_components=2, random_state=42)
+        X2 = pca_2d.fit_transform(X_np)
+        try:
+            centroids = pca_2d.transform(km_model.cluster_centers_)
+        except Exception:
+            centroids = None
+    else:
+        X2 = X_np if X_np.shape[1] == 2 else np.column_stack((X_np[:, 0], np.zeros(len(X_np))))
+        centroids = km_model.cluster_centers_ if km_model.cluster_centers_.shape[1] == 2 else None
+
+    df2 = pd.DataFrame(X2, columns=["PC1", "PC2"])
+    df2["cluster"] = labels
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+    palette = sns.color_palette("tab10", n_colors=len(np.unique(labels)))
+    sns.scatterplot(x="PC1", y="PC2", hue="cluster", data=df2, palette=palette, s=45, ax=ax, legend="full")
+    if centroids is not None:
+        ax.scatter(centroids[:, 0], centroids[:, 1], s=200, c="black", marker="X", label="centroid", edgecolor="white")
+    ax.set_title(title)
+    ax.set_xlabel("PC1")
+    ax.set_ylabel("PC2")
+    ax.legend(title="cluster", bbox_to_anchor=(1.05, 1), loc=2, borderaxespad=0.0)
+    fig.tight_layout()
+    show_and_save(fig, fname, show=True, save=save)
+
+
+def evaluate_predictions(y_true, y_pred, y_proba=None):
+    out = dict(
+        accuracy=accuracy_score(y_true, y_pred),
+        balanced_acc=balanced_accuracy_score(y_true, y_pred),
+        f1_macro=f1_score(y_true, y_pred, average="macro", zero_division=0),
+        precision_macro=precision_score(y_true, y_pred, average="macro", zero_division=0),
+        recall_macro=recall_score(y_true, y_pred, average="macro", zero_division=0),
+    )
+    if y_proba is not None:
+        try:
+            present = np.unique(y_true)
+            if len(present) >= 2:
+                out["roc_auc_ovr"] = roc_auc_score(
+                    y_true, y_proba, multi_class="ovr", labels=np.arange(y_proba.shape[1])
+                )
+            else:
+                out["roc_auc_ovr"] = float("nan")
+        except Exception:
+            out["roc_auc_ovr"] = float("nan")
+    return out
+
+
+def plot_confusion_matrix(cm, labels, title, fname):
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.imshow(cm, interpolation="nearest", cmap="Blues")
+    ax.set_title(title)
+    ax.set_xticks(np.arange(len(labels)))
+    ax.set_yticks(np.arange(len(labels)))
+    ax.set_xticklabels(labels, rotation=45)
+    ax.set_yticklabels(labels)
+    thresh = cm.max() / 2.0 if cm.size > 0 else 0.0
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            ax.text(
+                j,
+                i,
+                format(cm[i, j], "d"),
+                ha="center",
+                va="center",
+                color="white" if cm[i, j] > thresh else "black",
+            )
+    ax.set_ylabel("True label")
+    ax.set_xlabel("Predicted label")
+    fig.tight_layout()
+    show_and_save(fig, fname, show=True, save=True)
+
+
+def plot_roc_pr(y_true, y_proba, class_names, prefix):
+    n_classes = len(class_names)
+    y_true_arr = np.asarray(y_true)
+    y_true_bin = label_binarize(y_true_arr, classes=np.arange(n_classes))
+
+    for i, cls_name in enumerate(class_names):
+        if np.sum(y_true_bin[:, i]) == 0:
+            continue
+        fpr, tpr, _ = roc_curve(y_true_bin[:, i], y_proba[:, i])
+        roc_auc = auc(fpr, tpr)
+        fig, ax = plt.subplots()
+        ax.plot(fpr, tpr, label=f"AUC={roc_auc:.3f}")
+        ax.plot([0, 1], [0, 1], "--", color="gray")
+        ax.set_title(f"ROC Curve ({cls_name})")
+        ax.legend()
+        ax.set_xlabel("FPR")
+        ax.set_ylabel("TPR")
+        show_and_save(fig, f"{prefix}_roc_{cls_name}.png", show=True, save=True)
+
+        prec, rec, _ = precision_recall_curve(y_true_bin[:, i], y_proba[:, i])
+        fig, ax = plt.subplots()
+        ax.plot(rec, prec)
+        ax.set_title(f"Precision-Recall Curve ({cls_name})")
+        ax.set_xlabel("Recall")
+        ax.set_ylabel("Precision")
+        show_and_save(fig, f"{prefix}_pr_{cls_name}.png", show=True, save=True)
+
+
+print("\n=== [STEP 1] GRAPH-THEORETIC OMICS PIPELINE (GSE30784) ===")
+X_omics_raw, y_omics_idx = load_gse30784_omics()
+
+X_omics_train_raw, X_omics_test_raw, y_omics_train, y_omics_test = train_test_split(
+    X_omics_raw,
+    y_omics_idx,
+    test_size=OMICS_TEST_SIZE,
+    stratify=y_omics_idx,
+    random_state=42,
+)
+print(f"Omics Train shape: {X_omics_train_raw.shape} | Omics Test shape: {X_omics_test_raw.shape}")
+
+min_train_cls = int(pd.Series(y_omics_train).value_counts().min())
+n_splits_omics = min(OMICS_CV_FOLDS, min_train_cls)
+
+if n_splits_omics >= 2:
+    skf_omics = StratifiedKFold(n_splits=n_splits_omics, shuffle=True, random_state=42)
+    omics_cv_metrics = []
+    y_true_cv, y_pred_cv, y_proba_cv = [], [], []
+
+    for fold, (tr, va) in enumerate(skf_omics.split(X_omics_train_raw, y_omics_train), start=1):
+        X_tr_raw, X_va_raw = X_omics_train_raw.iloc[tr], X_omics_train_raw.iloc[va]
+        y_tr, y_va = y_omics_train[tr], y_omics_train[va]
+
+        prep_fold = GraphOmicsPreprocessor(
+            candidate_k=CANDIDATE_POOL_K,
+            n_selected=MAX_SELECTED_FEATURES,
+            corr_threshold=CORR_EDGE_THRESHOLD,
+            relevance_weight=RELEVANCE_WEIGHT,
+        )
+        X_tr_sel = prep_fold.fit_transform(X_tr_raw, y_tr)
+        X_va_sel = prep_fold.transform(X_va_raw)
+
+        clfs_fold, sw_fold = get_omics_classifiers(y_tr)
+        fold_probs = []
+        for name, clf in clfs_fold.items():
+            fit_omics_classifier(name, clf, X_tr_sel, y_tr, sw_fold)
+            fold_probs.append(get_probabilities(clf, X_va_sel))
+
+        ens_va_proba = omics_hybrid_ensemble(fold_probs, blend_alpha=0.5)
+        ens_va_pred = np.argmax(ens_va_proba, axis=1)
+        omics_cv_metrics.append(evaluate_predictions(y_va, ens_va_pred, ens_va_proba))
+
+        y_true_cv.extend(y_va)
+        y_pred_cv.extend(ens_va_pred)
+        y_proba_cv.append(ens_va_proba)
+
+    print("\n[Graph-Theoretic Omics Training Set Stratified CV Metrics]")
+    display(pd.DataFrame(omics_cv_metrics))
+    plot_confusion_matrix(
+        confusion_matrix(y_true_cv, y_pred_cv, labels=np.arange(len(CANONICAL_CLASSES))),
+        labels=CANONICAL_CLASSES,
+        title="Graph Omics Train CV Confusion Matrix",
+        fname="omics_cv_confusion_matrix.png",
+    )
+    plot_roc_pr(
+        y_true_cv,
+        np.vstack(y_proba_cv),
+        class_names=CANONICAL_CLASSES,
+        prefix="omics_cv",
+    )
+
+omics_prep = GraphOmicsPreprocessor(
+    candidate_k=CANDIDATE_POOL_K,
+    n_selected=MAX_SELECTED_FEATURES,
+    corr_threshold=CORR_EDGE_THRESHOLD,
+    relevance_weight=RELEVANCE_WEIGHT,
+)
+X_omics_train_sel = omics_prep.fit_transform(X_omics_train_raw, y_omics_train)
+X_omics_test_sel = omics_prep.transform(X_omics_test_raw)
+print(
+    f"Selected {len(omics_prep.selected_features_)} graph-theoretic genes "
+    f"across {omics_prep.graph_selector.n_communities_} communities."
+)
+
+plot_graph_gene_scores(
+    omics_prep.graph_selector.gene_scores_df_,
+    omics_prep.selected_features_,
+    fname="omics_graph_gene_selection.png",
+)
+
+km_model, sil_score = best_kmeans_by_silhouette(X_omics_train_sel)
+print(f"Omics Train KMeans best silhouette score: {sil_score:.4f}")
+plot_clusters(
+    X_omics_train_sel,
+    km_model,
+    km_model.predict(X_omics_train_sel),
+    title="Omics Train KMeans Clusters (2D PCA)",
+    fname="omics_train_kmeans_clusters.png",
+)
+plot_clusters(
+    X_omics_test_sel,
+    km_model,
+    km_model.predict(X_omics_test_sel),
+    title="Omics Test KMeans Clusters (2D PCA)",
+    fname="omics_test_kmeans_clusters.png",
+)
+
+omics_final_clfs, sw_train = get_omics_classifiers(y_omics_train)
+for name, clf in omics_final_clfs.items():
+    print(f"Fitting final omics model: {name}")
+    fit_omics_classifier(name, clf, X_omics_train_sel, y_omics_train, sw_train)
+
+
+def predict_omics_ensemble_probs(new_X_df: pd.DataFrame) -> pd.DataFrame:
+    X_new_sel = omics_prep.transform(new_X_df)
+    probs_list = [get_probabilities(clf, X_new_sel) for clf in omics_final_clfs.values()]
+    ens_probs = omics_hybrid_ensemble(probs_list, blend_alpha=0.5)
+    return pd.DataFrame(ens_probs, index=new_X_df.index, columns=CANONICAL_CLASSES)
+
+
+omics_test_probs_df = predict_omics_ensemble_probs(X_omics_test_raw)
+omics_test_probs = omics_test_probs_df.values
+omics_test_preds = np.argmax(omics_test_probs, axis=1)
+
+print("\n====== GRAPH OMICS HELD-OUT TEST SET REPORT ======")
+print(classification_report(y_omics_test, omics_test_preds, target_names=CANONICAL_CLASSES, zero_division=0))
+
+plot_confusion_matrix(
+    confusion_matrix(y_omics_test, omics_test_preds, labels=np.arange(len(CANONICAL_CLASSES))),
+    labels=CANONICAL_CLASSES,
+    title="Graph Omics Test Confusion Matrix",
+    fname="omics_test_confusion_matrix.png",
+)
+plot_roc_pr(
+    y_omics_test,
+    omics_test_probs,
+    class_names=CANONICAL_CLASSES,
+    prefix="omics_test",
+)
+
+omics_cohort_probs = omics_test_probs_df.mean(axis=0)
+
+
+# =====================================================================
+# PART 2: IMAGE CLASSIFICATION BRANCH (ORALCDATA1040 + EFFICIENTNET-B5 + CBAM)
+# =====================================================================
+print("\n=== [STEP 2] IMAGE CLASSIFICATION PIPELINE (OralCData1040) ===")
+
+
+def resolve_image_splits(default_train, default_test):
+    if os.path.isdir(default_train) and os.path.isdir(default_test):
+        return default_train, default_test
+
+    candidate_roots = [
+        "/kaggle/working/OralCData1040",
+        "/kaggle/input/datasets/mohitkumarhalder/oralcdata1040",
+    ]
+    for base in ["/kaggle/working", "/kaggle/input"]:
+        if not os.path.isdir(base):
+            continue
+        for r, dirs, _ in os.walk(base):
+            if "oralcdata1040" in r.lower() and {"train", "test"} & {d.lower() for d in dirs}:
+                candidate_roots.insert(0, r)
+
+    found_root = next((p for p in candidate_roots if os.path.isdir(p)), None)
+    train_path, test_path = default_train, default_test
+    if found_root:
+        for d_root, _, _ in os.walk(found_root):
+            base_name = os.path.basename(d_root).lower()
+            if base_name == "train":
+                train_path = d_root
+            elif base_name == "test":
+                test_path = d_root
+    return train_path, test_path
+
+
+TRAIN_DIR, TEST_DIR = resolve_image_splits(DEFAULT_TRAIN_DIR, DEFAULT_TEST_DIR)
+
+
+class CustomDataset(Dataset):
+    def __init__(self, root):
+        self.samples = []
+        if root and os.path.isdir(root):
+            for cls in sorted(os.listdir(root)):
+                p = os.path.join(root, cls)
+                if os.path.isdir(p):
+                    mapped_cls = normalize_label_name(cls)
+                    for img in sorted(os.listdir(p)):
+                        if img.lower().endswith(("png", "jpg", "jpeg", "bmp", "tiff")):
+                            self.samples.append((os.path.join(p, img), mapped_cls, cls))
+        self.labels = [s[1] for s in self.samples]
+        self.raw_folders = [s[2] for s in self.samples]
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        path, label, _ = self.samples[idx]
+        img = cv2.imread(path)
+        if img is None:
+            raise FileNotFoundError(f"Unable to read image: {path}")
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        img = cv2.resize(img, IMG_SIZE)
+        img = torch.tensor(img).permute(2, 0, 1).float() / 255.0
+        return img, label
+
+
+train_ds = CustomDataset(TRAIN_DIR)
+test_ds = CustomDataset(TEST_DIR)
+
+train_valid_idx = [i for i, lbl in enumerate(train_ds.labels) if pd.notna(lbl)]
+test_valid_idx = [i for i, lbl in enumerate(test_ds.labels) if pd.notna(lbl)]
+
+train_ds.samples = [train_ds.samples[i] for i in train_valid_idx]
+train_ds.labels = [train_ds.labels[i] for i in train_valid_idx]
+test_ds.samples = [test_ds.samples[i] for i in test_valid_idx]
+test_ds.labels = [test_ds.labels[i] for i in test_valid_idx]
+
+if len(train_ds) == 0 or len(test_ds) == 0:
+    raise RuntimeError(
+        f"Missing mapped image samples (train={len(train_ds)}, test={len(test_ds)}). "
+        f"Check TRAIN_DIR={TRAIN_DIR} and TEST_DIR={TEST_DIR}."
+    )
+
+y_img_train = np.array([CLASS_TO_IDX[lbl] for lbl in train_ds.labels])
+y_img_test = np.array([CLASS_TO_IDX[lbl] for lbl in test_ds.labels])
+
+train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=False)
+test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False)
+
+
+class ChannelAttention(torch.nn.Module):
+    def __init__(self, in_planes, ratio=16):
+        super().__init__()
+        hidden = max(1, in_planes // ratio)
+        self.avg_pool = torch.nn.AdaptiveAvgPool2d(1)
+        self.max_pool = torch.nn.AdaptiveMaxPool2d(1)
+        self.fc = torch.nn.Sequential(
+            torch.nn.Conv2d(in_planes, hidden, 1, bias=False),
+            torch.nn.ReLU(),
+            torch.nn.Conv2d(hidden, in_planes, 1, bias=False),
+        )
+        self.sigmoid = torch.nn.Sigmoid()
+
+    def forward(self, x):
+        return self.sigmoid(self.fc(self.avg_pool(x)) + self.fc(self.max_pool(x)))
+
+
+class SpatialAttention(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(2, 1, 7, padding=3, bias=False)
+        self.sigmoid = torch.nn.Sigmoid()
+
+    def forward(self, x):
+        avg = torch.mean(x, 1, keepdim=True)
+        max_, _ = torch.max(x, 1, keepdim=True)
+        return self.sigmoid(self.conv(torch.cat([avg, max_], 1)))
+
+
+class CBAM(torch.nn.Module):
+    def __init__(self, ch):
+        super().__init__()
+        self.ca = ChannelAttention(ch)
+        self.sa = SpatialAttention()
+
+    def forward(self, x):
+        x = x * self.ca(x)
+        x = x * self.sa(x)
+        return x
+
+
+class Extractor(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = timm.create_model("efficientnet_b5", pretrained=True, features_only=True)
+        self.ch = self.backbone.feature_info[-1]["num_chs"]
+        self.cbam = CBAM(self.ch)
+        self.pool = torch.nn.AdaptiveAvgPool2d(1)
+
+    def forward(self, x):
+        x = self.backbone(x)[-1]
+        x = self.cbam(x)
+        return self.pool(x).flatten(1)
+
+
+extractor = Extractor().to(device).eval()
+
+
+def extract_image_features(loader):
+    feats, labels = [], []
+    with torch.no_grad():
+        for imgs, labs in tqdm(loader):
+            imgs = imgs.to(device)
+            f = extractor(imgs).cpu().numpy()
+            feats.append(f)
+            labels.extend(labs)
+    if not feats:
+        raise RuntimeError("Empty DataLoader during image feature extraction.")
+    return np.vstack(feats), labels
+
+
+train_feats, _ = extract_image_features(train_loader)
+test_feats, _ = extract_image_features(test_loader)
+
+
+def build_image_models(n_classes):
+    pca_models = {
+        "SVM": SVC(kernel="rbf", probability=True, random_state=42),
+        "MLP": MLPClassifier(
+            hidden_layer_sizes=(512, 256, 128),
+            alpha=1e-5,
+            learning_rate_init=0.05,
+            max_iter=2000,
+            early_stopping=True,
+            validation_fraction=0.1,
+            n_iter_no_change=20,
+            random_state=42,
+        ),
+    }
+    raw_models = {
+        "KNN": KNeighborsClassifier(n_neighbors=8),
+        "XGB": XGBClassifier(
+            objective="multi:softprob",
+            num_class=n_classes,
+            n_estimators=1200,
+            max_depth=6,
+            learning_rate=0.04,
+            subsample=0.9,
+            colsample_bytree=0.9,
+            min_child_weight=2,
+            gamma=0.05,
+            reg_alpha=0.5,
+            reg_lambda=1.5,
+            tree_method="hist",
+            eval_metric="mlogloss",
+            random_state=42,
+        ),
+    }
+    return pca_models, raw_models
+
+
+def align_probs_to_canonical(probs, fitted_classes):
+    out = np.full((probs.shape[0], len(CANONICAL_CLASSES)), 1e-9, dtype=np.float64)
+    for col_idx, cls_idx in enumerate(fitted_classes):
+        if 0 <= int(cls_idx) < len(CANONICAL_CLASSES):
+            out[:, int(cls_idx)] = np.maximum(probs[:, col_idx], 1e-9)
+    return out / out.sum(axis=1, keepdims=True)
+
+
+def weighted_ensemble(models, pca_names, X_pca, X_raw):
+    weights = {"MLP": 0.5, "SVM": 0.2, "KNN": 0.1, "XGB": 0.2}
+    log_sum = np.zeros((X_raw.shape[0], len(CANONICAL_CLASSES)), dtype=np.float64)
+    for name, clf in models.items():
+        raw_p = clf.predict_proba(X_pca) if name in pca_names else clf.predict_proba(X_raw)
+        p = align_probs_to_canonical(raw_p, clf.classes_)
+        log_sum += weights[name] * np.log(np.clip(p, 1e-9, 1.0))
+    probs = np.exp(log_sum)
+    return probs / probs.sum(axis=1, keepdims=True)
+
+
+def geometric_mean_ensemble(models, pca_names, X_pca, X_raw):
+    log_list = []
+    for name, clf in models.items():
+        raw_p = clf.predict_proba(X_pca) if name in pca_names else clf.predict_proba(X_raw)
+        p = align_probs_to_canonical(raw_p, clf.classes_)
+        log_list.append(np.log(np.clip(p, 1e-9, 1.0)))
+    probs = np.exp(np.mean(log_list, axis=0))
+    return probs / probs.sum(axis=1, keepdims=True)
+
+
+img_cv_splits = min(5, int(pd.Series(y_img_train).value_counts().min()))
+if img_cv_splits >= 2:
+    skf_img = StratifiedKFold(n_splits=img_cv_splits, shuffle=True, random_state=42)
+    w_scores, g_scores, h_scores = [], [], []
+    for tr, te in skf_img.split(train_feats, y_img_train):
+        n_p_fold = min(PCA_COMPONENTS, max(1, len(tr) - 1), train_feats.shape[1])
+        pca_fold = PCA(n_components=n_p_fold, random_state=42)
+        X_tr_pca = pca_fold.fit_transform(train_feats[tr])
+        X_te_pca = pca_fold.transform(train_feats[te])
+
+        pca_m, raw_m = build_image_models(len(CANONICAL_CLASSES))
+        models_fold = {}
+        for name, clf in pca_m.items():
+            clf.fit(X_tr_pca, y_img_train[tr])
+            models_fold[name] = clf
+        for name, clf in raw_m.items():
+            clf.fit(train_feats[tr], y_img_train[tr])
+            models_fold[name] = clf
+
+        pw = weighted_ensemble(models_fold, set(pca_m.keys()), X_te_pca, train_feats[te])
+        pg = geometric_mean_ensemble(models_fold, set(pca_m.keys()), X_te_pca, train_feats[te])
+        ph = 0.5 * (pw + pg)
+
+        w_scores.append(accuracy_score(y_img_train[te], pw.argmax(1)))
+        g_scores.append(accuracy_score(y_img_train[te], pg.argmax(1)))
+        h_scores.append(accuracy_score(y_img_train[te], ph.argmax(1)))
+
+    print(
+        f"\nImage {img_cv_splits}-Fold CV -> Weighted: {np.mean(w_scores):.4f} | "
+        f"GeoMean: {np.mean(g_scores):.4f} | Hybrid: {np.mean(h_scores):.4f}"
+    )
+
+n_pca_full = min(PCA_COMPONENTS, max(1, train_feats.shape[0] - 1), train_feats.shape[1])
+pca_img = PCA(n_components=n_pca_full, random_state=42)
+X_train_pca = pca_img.fit_transform(train_feats)
+X_test_pca = pca_img.transform(test_feats)
+
+pca_final, raw_final = build_image_models(len(CANONICAL_CLASSES))
+models_img_all = {}
+for name, clf in pca_final.items():
+    clf.fit(X_train_pca, y_img_train)
+    models_img_all[name] = clf
+for name, clf in raw_final.items():
+    clf.fit(train_feats, y_img_train)
+    models_img_all[name] = clf
+
+pw_test = weighted_ensemble(models_img_all, set(pca_final.keys()), X_test_pca, test_feats)
+pg_test = geometric_mean_ensemble(models_img_all, set(pca_final.keys()), X_test_pca, test_feats)
+ph_test = 0.5 * (pw_test + pg_test)
+y_img_test_pred = ph_test.argmax(1)
+
+print("\n====== IMAGE HELD-OUT TEST: HYBRID (BEST) ======")
+print(classification_report(y_img_test, y_img_test_pred, target_names=CANONICAL_CLASSES, zero_division=0))
+
+plot_confusion_matrix(
+    confusion_matrix(y_img_test, y_img_test_pred, labels=np.arange(len(CANONICAL_CLASSES))),
+    labels=CANONICAL_CLASSES,
+    title="Image Test Confusion Matrix (Hybrid)",
+    fname="image_test_confusion_matrix.png",
+)
+plot_roc_pr(
+    y_img_test,
+    ph_test,
+    class_names=CANONICAL_CLASSES,
+    prefix="image_test",
+)
+
+image_cohort_probs = pd.DataFrame(ph_test, columns=CANONICAL_CLASSES).mean(axis=0)
+
+
+# =====================================================================
+# PART 3: MULTIMODAL FUSION SUMMARY PLOT & SAVE
+# =====================================================================
+print("\n=== [STEP 3] MULTIMODAL FUSION (GRAPH OMICS TEST + IMAGE TEST) ===")
+
+cohort_fusion_df = pd.DataFrame({
+    "omics_test_mean_prob": omics_cohort_probs,
+    "image_test_mean_prob": image_cohort_probs,
+    "blended_class_prob": (
+        OMICS_FUSION_WEIGHT * omics_cohort_probs + (1.0 - OMICS_FUSION_WEIGHT) * image_cohort_probs
+    ),
+})
+cohort_fusion_df["fused_predicted_class"] = cohort_fusion_df["blended_class_prob"].idxmax()
+display(cohort_fusion_df)
+
+fig, ax = plt.subplots(figsize=(8, 5))
+cohort_fusion_df[["omics_test_mean_prob", "image_test_mean_prob", "blended_class_prob"]].plot(
+    kind="bar", ax=ax
+)
+ax.set_title("Class-Level Probability Comparison: Graph Omics Test vs. Image Test vs. Blended")
+ax.set_ylabel("Mean Probability")
+ax.set_xticklabels(CANONICAL_CLASSES, rotation=0)
+fig.tight_layout()
+show_and_save(fig, "multimodal_class_probabilities.png", show=True, save=True)
+
+
+def predict_new_omics_multimodal(new_X_df, alpha=0.7):
+    p_om = predict_omics_ensemble_probs(new_X_df)
+    p_im_prior = np.tile(image_cohort_probs.values, (len(p_om), 1))
+    blended = alpha * p_om.values + (1.0 - alpha) * p_im_prior
+    out = pd.DataFrame(blended, index=p_om.index, columns=CANONICAL_CLASSES)
+    out["predicted_class"] = out.idxmax(axis=1)
+    return out
+
+
+def predict_new_images_multimodal(new_loader, alpha=0.7):
+    new_feats, _ = extract_image_features(new_loader)
+    new_pca = pca_img.transform(new_feats)
+    pw = weighted_ensemble(models_img_all, set(pca_final.keys()), new_pca, new_feats)
+    pg = geometric_mean_ensemble(models_img_all, set(pca_final.keys()), new_pca, new_feats)
+    p_im = 0.5 * (pw + pg)
+    p_om_prior = np.tile(omics_cohort_probs.values, (len(p_im), 1))
+    blended = alpha * p_im + (1.0 - alpha) * p_om_prior
+    out = pd.DataFrame(blended, columns=CANONICAL_CLASSES)
+    out["predicted_class"] = out.idxmax(axis=1)
+    return out
+
+
+joblib.dump(
+    {
+        "reference_paper": "Rostami et al. (2022), Artificial Intelligence in Medicine 123:102228",
+        "canonical_classes": CANONICAL_CLASSES,
+        "omics_preprocessor": omics_prep,
+        "omics_kmeans": km_model,
+        "omics_classifiers": omics_final_clfs,
+        "omics_test_indices": list(X_omics_test_raw.index),
+        "omics_cohort_probs": omics_cohort_probs,
+        "image_pca": pca_img,
+        "image_classifiers": models_img_all,
+        "image_cohort_probs": image_cohort_probs,
+        "cohort_fusion_df": cohort_fusion_df,
+    },
+    SAVE_PATH,
+)
+print(f"\nSaved all models and fusion results to: {SAVE_PATH}")
+print(f"All plots saved under: {PLOTS_DIR}")
